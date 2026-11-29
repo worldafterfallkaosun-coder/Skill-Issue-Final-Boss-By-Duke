@@ -1,5 +1,7 @@
 --[[
-  SKILL ISSUE FINAL BOSS v1.9  |  By Duke
+  SKILL ISSUE FINAL BOSS v2.0  |  By Duke
+  v2.0: tab baru "Lag Pro" (SRC.pro, ditanam di file ini): culling per-zona, diet UI map, fisika hemat,
+        script governor, scanner script map, monitor remote ramai.
   v1.9: perbaikan lag hub (scan getgc dibatasi, efek UI default mati + otomatis mati saat FPS < 30, poll modul hemat,
         setfpscap tidak diulang tiap detik, pelindung tampilan pemain lebih ringan, LOD aksesori default 150).
   v1.8: slider Jarak render bisa digeser (jembatan langsung ke modul anti-lag) + parry v13.5: pulsa `true` tepat sebelum hit
@@ -3675,10 +3677,1238 @@ local P0 = PROFILES[CFG.Mode]
 say(string.format("siap | mode %s | base %.1f / max %.1f tap/detik | cap %d/dtk", CFG.Mode, P0.Base, P0.Max, P0.Cap))
 ]=====]
 
+SRC.pro = [=====[
+--[[
+  SIFB LAG PRO v1.1  |  By Duke  |  modul tambahan buat hub (jalan sendiri, hub tidak diubah)
+  v1.1: + scanner script map (status AKTIF/HEMAT/BEKU/MATI per script, uji biaya per script)
+        + monitor remote ramai (pantau event per detik, bisukan remote yang spam)
+
+  Menyerang tiga penyebab berat di map ramai:
+    1. PART       : culling per-ZONA (grid 48 stud), bukan per-part. Ribuan part dicek sebagai ratusan sel,
+                    disembunyikan lewat LocalTransparencyModifier (lokal, tidak ke server) dalam potongan kecil
+                    per frame. Part bergerak, karakter, dan part raksasa (lantai) tidak disentuh.
+    2. UI MAP     : BillboardGui/SurfaceGui dibatasi MaxDistance, PlayerList dimatikan, hiasan UI
+                    (UIStroke/UIGradient) bisa dimatikan, dan daftar ScreenGui terberat bisa ditutup.
+    3. SCRIPT MAP : "Script governor". Memetakan semua koneksi Heartbeat/RenderStepped/Stepped per script,
+                    bisa ditest (matikan sebentar, lihat berapa ms frame turun) dan di-THROTTLE
+                    (jalan 30/15/8 kali per detik, bukan tiap frame) tanpa mematikan script.
+    + Fisika hemat (InterpolationThrottling, PhysicsEnvironmentalThrottle, detail mesh).
+
+  Cara pakai: execute SETELAH hub.  Hotkey F6 = sembunyi/tampil panel.
+  Butuh executor dengan getconnections + debug.info buat governor. Fitur lain jalan tanpa itu.
+  Konfigurasi tersimpan di SIFB_lagpro.json.
+]]
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local UIS          = game:GetService("UserInputService")
+local StarterGui   = game:GetService("StarterGui")
+local HttpService  = game:GetService("HttpService")
+local LP           = Players.LocalPlayer
+local PGui         = LP:WaitForChild("PlayerGui")
+local env          = (getgenv and getgenv()) or _G
+
+if env.SIFB_LAGPRO_STOP then pcall(env.SIFB_LAGPRO_STOP) end
+
+local alive, conns = true, {}
+local function track(c) conns[#conns + 1] = c; return c end
+
+local CAP = {
+    conn = type(getconnections) == "function",
+    dbg  = type(debug) == "table" and type(debug.info) == "function",
+    file = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function",
+}
+
+-- =====================================================================
+--  KONFIGURASI
+-- =====================================================================
+local CFGFILE = "SIFB_lagpro.json"
+local CFG = {
+    cull = true,  cullDist = 150,
+    gui = true,   guiDist = 70,
+    plist = true, deco = false, phys = true,
+    rates = {}, scripts = {}, remotes = {},
+}
+local function saveCfg()
+    if not CAP.file then return end
+    pcall(function() writefile(CFGFILE, HttpService:JSONEncode(CFG)) end)
+end
+if CAP.file then
+    pcall(function()
+        if not isfile(CFGFILE) then return end
+        local d = HttpService:JSONDecode(readfile(CFGFILE))
+        if type(d) ~= "table" then return end
+        for _, k in ipairs({ "cull", "gui", "plist", "deco", "phys" }) do
+            if type(d[k]) == "boolean" then CFG[k] = d[k] end
+        end
+        if type(d.cullDist) == "number" then CFG.cullDist = math.clamp(d.cullDist, 60, 400) end
+        if type(d.guiDist) == "number" then CFG.guiDist = math.clamp(d.guiDist, 20, 300) end
+        if type(d.rates) == "table" then
+            for k, v in pairs(d.rates) do
+                if type(k) == "string" and type(v) == "number" and v > 0 then CFG.rates[k] = v end
+            end
+        end
+        if type(d.scripts) == "table" then
+            for k, v in pairs(d.scripts) do
+                if type(k) == "string" and (v == 1 or v == 2 or v == 3) then CFG.scripts[k] = v end
+            end
+        end
+        if type(d.remotes) == "table" then
+            for k, v in pairs(d.remotes) do
+                if type(k) == "string" and v == true then CFG.remotes[k] = true end
+            end
+        end
+    end)
+end
+
+local UI = {}
+local function say(msg)
+    print("[LAGPRO] " .. tostring(msg))
+    if UI.status then UI.status.Text = tostring(msg) end
+    if env.SIFB_LAGPRO_SAY then pcall(env.SIFB_LAGPRO_SAY, tostring(msg)) end
+end
+
+local function setLTM(p, v) p.LocalTransparencyModifier = v end
+
+-- apakah objek berada di dalam model berhumanoid (karakter / NPC)
+local humCache = setmetatable({}, { __mode = "k" })
+local function underChar(o)
+    local m, depth = o.Parent, 0
+    while m and m ~= workspace and depth < 12 do
+        if m:IsA("Model") then
+            local h = humCache[m]
+            if h == nil then
+                h = m:FindFirstChildOfClass("Humanoid") ~= nil
+                humCache[m] = h
+            end
+            if h then return true end
+        end
+        m = m.Parent
+        depth += 1
+    end
+    return false
+end
+
+-- =====================================================================
+--  1) CULLING PER-ZONA
+-- =====================================================================
+local CELL = 48
+local CULL = { cells = {}, of = setmetatable({}, { __mode = "k" }), queue = {}, qh = 1, qt = 0,
+    total = 0, running = false, building = false, addConn = nil }
+
+local function cullAdd(p)
+    if CULL.of[p] then return end
+    pcall(function()
+        if p.ClassName == "Terrain" or not p.Anchored or p.Transparency >= 1 or p.Size.Magnitude > 160 then return end
+        if underChar(p) then return end
+        local pos = p.Position
+        local cx, cz = math.floor(pos.X / CELL), math.floor(pos.Z / CELL)
+        local key = (cx + 5000) * 10000 + (cz + 5000)
+        local c = CULL.cells[key]
+        if not c then
+            c = { parts = {}, wx = (cx + 0.5) * CELL, wz = (cz + 0.5) * CELL, hidden = false, want = false, queued = false }
+            CULL.cells[key] = c
+        end
+        c.parts[#c.parts + 1] = p
+        CULL.of[p] = c
+        CULL.total += 1
+    end)
+end
+
+function CULL.build()
+    if CULL.building then return end
+    CULL.building = true
+    task.spawn(function()
+        local list = workspace:GetDescendants()
+        for i = 1, #list do
+            if not alive or not CULL.running then break end
+            local o = list[i]
+            if o:IsA("BasePart") then cullAdd(o) end
+            if i % 2500 == 0 then task.wait() end
+        end
+        CULL.building = false
+    end)
+end
+
+function CULL.start()
+    if CULL.running then return end
+    CULL.cells, CULL.of, CULL.total = {}, setmetatable({}, { __mode = "k" }), 0
+    CULL.queue, CULL.qh, CULL.qt = {}, 1, 0
+    CULL.running = true
+    CULL.addConn = workspace.DescendantAdded:Connect(function(o)
+        if CULL.running and o:IsA("BasePart") then cullAdd(o) end
+    end)
+    CULL.build()
+end
+
+function CULL.restore(sync)
+    local list = {}
+    for _, c in pairs(CULL.cells) do
+        if c.hidden or c.i or c.tgt then list[#list + 1] = c end
+    end
+    local n = 0
+    for _, c in ipairs(list) do
+        for _, p in ipairs(c.parts) do
+            if p.Parent then pcall(setLTM, p, 0) end
+            n += 1
+            if not sync and n % 3000 == 0 then task.wait() end
+        end
+        c.hidden, c.want, c.queued, c.i, c.tgt = false, false, false, nil, nil
+    end
+    CULL.queue, CULL.qh, CULL.qt = {}, 1, 0
+end
+
+function CULL.stop(sync)
+    CULL.running = false
+    if CULL.addConn then CULL.addConn:Disconnect(); CULL.addConn = nil end
+    if sync then CULL.restore(true) else task.spawn(CULL.restore, false) end
+end
+
+function CULL.tick()
+    if not CULL.running then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local cp, D = cam.CFrame.Position, CFG.cullDist
+    for _, c in pairs(CULL.cells) do
+        local dx, dz = c.wx - cp.X, c.wz - cp.Z
+        local d = math.sqrt(dx * dx + dz * dz) - CELL * 0.75
+        if d > D then c.want = true elseif d < D * 0.88 then c.want = false end
+        if c.want ~= c.hidden and not c.queued then
+            c.queued = true
+            CULL.qt += 1
+            CULL.queue[CULL.qt] = c
+        end
+    end
+end
+
+-- dipanggil tiap Heartbeat: kerja dibatasi ~2.5 ms per frame
+function CULL.pump()
+    local t0 = os.clock()
+    while CULL.qh <= CULL.qt and os.clock() - t0 < 0.0025 do
+        local c = CULL.queue[CULL.qh]
+        if c.i and c.tgt ~= c.want then c.i = 1 end
+        c.tgt = c.want
+        local v = c.tgt and 1 or 0
+        local parts, i, n = c.parts, c.i or 1, #c.parts
+        while i <= n do
+            local p = parts[i]
+            if p.Parent then pcall(setLTM, p, v) end
+            i += 1
+            if i % 150 == 0 and os.clock() - t0 > 0.0025 then break end
+        end
+        if i > n then
+            c.i, c.hidden, c.queued = nil, c.tgt, false
+            CULL.queue[CULL.qh] = nil
+            CULL.qh += 1
+        else
+            c.i = i
+        end
+    end
+    if CULL.qh > CULL.qt and CULL.qt > 0 then CULL.queue, CULL.qh, CULL.qt = {}, 1, 0 end
+end
+
+function CULL.hiddenParts()
+    local n = 0
+    for _, c in pairs(CULL.cells) do if c.hidden then n += #c.parts end end
+    return n
+end
+
+track(RunService.Heartbeat:Connect(function()
+    if CULL.running then CULL.pump() end
+end))
+
+-- =====================================================================
+--  2) DIET UI MAP
+-- =====================================================================
+local SKIPGUI = { SIFB_Hub = true, SIFB_LagPro = true, NonoAntiLag = true, GymBotUI = true, WRAITH_UI = true,
+    TouchGui = true, Chat = true, BubbleChat = true }
+local GD = { orig = setmetatable({}, { __mode = "k" }), deco = setmetatable({}, { __mode = "k" }),
+    guiOn = false, decoOn = false, guiConn = nil, decoConn = nil, plOrig = nil }
+
+local function fitGui(o)
+    pcall(function()
+        if GD.orig[o] == nil then GD.orig[o] = o.MaxDistance end
+        local lim = CFG.guiDist
+        if underChar(o) then lim = math.max(lim, 100) end
+        local base = GD.orig[o]
+        o.MaxDistance = (base == 0 or base > lim) and lim or base
+    end)
+end
+
+function GD.guiStart()
+    if GD.guiOn then return end
+    GD.guiOn = true
+    GD.guiConn = workspace.DescendantAdded:Connect(function(o)
+        if GD.guiOn and (o.ClassName == "BillboardGui" or o.ClassName == "SurfaceGui") then fitGui(o) end
+    end)
+    task.spawn(function()
+        local list = workspace:GetDescendants()
+        for i = 1, #list do
+            if not alive or not GD.guiOn then return end
+            local c = list[i].ClassName
+            if c == "BillboardGui" or c == "SurfaceGui" then fitGui(list[i]) end
+            if i % 2500 == 0 then task.wait() end
+        end
+    end)
+end
+function GD.guiRefresh()
+    if not GD.guiOn then return end
+    for o in pairs(GD.orig) do if o.Parent then fitGui(o) end end
+end
+function GD.guiStop()
+    GD.guiOn = false
+    if GD.guiConn then GD.guiConn:Disconnect(); GD.guiConn = nil end
+    for o, v in pairs(GD.orig) do pcall(function() o.MaxDistance = v end) end
+    GD.orig = setmetatable({}, { __mode = "k" })
+end
+
+local function decoApply(o)
+    if o.ClassName ~= "UIStroke" and o.ClassName ~= "UIGradient" then return end
+    pcall(function()
+        local g = o:FindFirstAncestorOfClass("ScreenGui")
+        if g and SKIPGUI[g.Name] then return end
+        if GD.deco[o] == nil then GD.deco[o] = o.Enabled end
+        o.Enabled = false
+    end)
+end
+function GD.decoStart()
+    if GD.decoOn then return end
+    GD.decoOn = true
+    GD.decoConn = PGui.DescendantAdded:Connect(function(o) if GD.decoOn then decoApply(o) end end)
+    task.spawn(function()
+        local list = PGui:GetDescendants()
+        for i = 1, #list do
+            if not alive or not GD.decoOn then return end
+            decoApply(list[i])
+            if i % 1500 == 0 then task.wait() end
+        end
+    end)
+end
+function GD.decoStop()
+    GD.decoOn = false
+    if GD.decoConn then GD.decoConn:Disconnect(); GD.decoConn = nil end
+    for o, v in pairs(GD.deco) do pcall(function() o.Enabled = v end) end
+    GD.deco = setmetatable({}, { __mode = "k" })
+end
+
+function GD.plistOn()
+    if GD.plOrig == nil then
+        local ok, v = pcall(StarterGui.GetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.PlayerList)
+        GD.plOrig = ok and v or true
+    end
+    pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.PlayerList, false)
+end
+function GD.plistOff()
+    if GD.plOrig ~= nil then
+        pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.PlayerList, GD.plOrig)
+    end
+end
+
+-- daftar ScreenGui terberat (jumlah objek) supaya kelihatan UI mana yang berat
+local HV = { list = {} }
+function HV.render()
+    if not UI.heavy then return end
+    for _, c in ipairs(UI.heavy:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    for i = 1, math.min(6, #HV.list) do
+        local it = HV.list[i]
+        local r = UI.new("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = UI.ROW, BackgroundTransparency = 0.2,
+            BorderSizePixel = 0, LayoutOrder = i }, UI.heavy)
+        UI.corner(r, 8)
+        UI.label(r, it.g.Name .. "  ·  " .. it.n .. " objek", 11, UI.TXT, nil,
+            { Size = UDim2.new(1, -70, 1, 0), Position = UDim2.fromOffset(8, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+        local on = true
+        pcall(function() on = it.g.Enabled end)
+        local b = UI.new("TextButton", { Size = UDim2.fromOffset(52, 20), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0),
+            Text = on and "Tutup" or "Buka", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = UI.TXT,
+            BackgroundColor3 = on and UI.BTN or UI.ON, BorderSizePixel = 0, AutoButtonColor = false }, r)
+        UI.corner(b, 7)
+        b.Activated:Connect(function()
+            pcall(function() it.g.Enabled = not it.g.Enabled end)
+            HV.render()
+        end)
+    end
+end
+function HV.scan()
+    local out = {}
+    for _, g in ipairs(PGui:GetChildren()) do
+        if g:IsA("ScreenGui") and not SKIPGUI[g.Name] then
+            local ok, d = pcall(function() return #g:GetDescendants() end)
+            out[#out + 1] = { g = g, n = ok and d or 0 }
+        end
+    end
+    table.sort(out, function(a, b) return a.n > b.n end)
+    HV.list = out
+    HV.render()
+    say("UI: " .. #out .. " ScreenGui dipindai")
+end
+
+-- =====================================================================
+--  3) FISIKA & MESH HEMAT
+-- =====================================================================
+local PH = { on = false, orig = {} }
+function PH.start()
+    if PH.on then return end
+    PH.on = true
+    pcall(function()
+        PH.orig.it = workspace.InterpolationThrottling
+        workspace.InterpolationThrottling = Enum.InterpolationThrottlingMode.Enabled
+    end)
+    pcall(function()
+        local ph = settings().Physics
+        PH.orig.env = ph.PhysicsEnvironmentalThrottle
+        ph.PhysicsEnvironmentalThrottle = Enum.EnviromentalPhysicsThrottle.Skip4
+    end)
+    pcall(function()
+        local r = settings().Rendering
+        PH.orig.mesh = r.MeshPartDetailLevel
+        r.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04
+    end)
+end
+function PH.stop()
+    if not PH.on then return end
+    PH.on = false
+    pcall(function() if PH.orig.it ~= nil then workspace.InterpolationThrottling = PH.orig.it end end)
+    pcall(function() if PH.orig.env ~= nil then settings().Physics.PhysicsEnvironmentalThrottle = PH.orig.env end end)
+    pcall(function() if PH.orig.mesh ~= nil then settings().Rendering.MeshPartDetailLevel = PH.orig.mesh end end)
+    PH.orig = {}
+end
+
+-- =====================================================================
+--  4) SCRIPT GOVERNOR
+-- =====================================================================
+local SIGS = { { RunService.Heartbeat, "Heartbeat" }, { RunService.RenderStepped, "RenderStepped" }, { RunService.Stepped, "Stepped" } }
+local PROTECT = { "SIFB", "WRAITH", "Nono", "GymBot", "CLASH", "CoreGui", "RobloxGui", "PlayerModule", "ControlModule",
+    "CameraModule", "BaseCamera", "RbxCharacterSounds", "Chat", "TopbarPlus" }
+local KEEP = { "gym", "combat", "clash", "parry", "block", "guard", "fight", "battle", "skill", "dash", "punch", "kick",
+    "damage", "health", "cooldown", "input", "move" }
+
+local function isProtected(src)
+    if src == "?" or src:find("^%[string") or src:find("^=") then return true end
+    local l = src:lower()
+    for _, p in ipairs(PROTECT) do
+        if l:find(p:lower(), 1, true) then return true end
+    end
+    return false
+end
+local function keepName(src)
+    local l = src:lower()
+    for _, k in ipairs(KEEP) do
+        if l:find(k, 1, true) then return true end
+    end
+    return false
+end
+local function short(src)
+    local a, b = src:match("([^%.]+)%.([^%.]+)$")
+    return a and (a .. "." .. b) or src
+end
+
+local GOV = { groups = {}, busy = false }
+
+function GOV.scan()
+    if not (CAP.conn and CAP.dbg) then return false end
+    for _, sg in ipairs(SIGS) do
+        local ok, list = pcall(getconnections, sg[1])
+        if ok and type(list) == "table" then
+            for _, c in ipairs(list) do
+                local f
+                pcall(function() f = c.Function end)
+                if type(f) == "function" then
+                    local ok2, s = pcall(debug.info, f, "s")
+                    local src = (ok2 and type(s) == "string" and s ~= "") and s or "?"
+                    local key = src .. "|" .. sg[2]
+                    local g = GOV.groups[key]
+                    if not g then
+                        g = { key = key, src = src, sig = sg[2], fns = {}, conns = {}, n = 0, hz = 0, acc = 0, protected = isProtected(src) }
+                        GOV.groups[key] = g
+                    end
+                    if not g.fns[f] then
+                        g.fns[f] = true
+                        g.conns[#g.conns + 1] = c
+                        g.n += 1
+                        if g.hz ~= 0 then pcall(function() c:Disable() end) end
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
+-- hz: 0 = normal, -1 = mati total (dipakai uji), >0 = throttle
+function GOV.set(g, hz)
+    if hz == g.hz then return end
+    if hz == 0 then
+        for _, c in ipairs(g.conns) do pcall(function() c:Enable() end) end
+        g.hz, g.acc = 0, 0
+        CFG.rates[g.key] = nil
+    else
+        local okAny = false
+        for _, c in ipairs(g.conns) do
+            if pcall(function() c:Disable() end) then okAny = true end
+        end
+        if not okAny then say("Executor tidak bisa Disable koneksi ini"); return end
+        g.hz, g.acc = hz, 0
+        if hz > 0 then CFG.rates[g.key] = hz end
+    end
+end
+
+local function drive(sig, dt)
+    for _, g in pairs(GOV.groups) do
+        if g.hz > 0 and g.sig == sig then
+            g.acc += dt
+            if g.acc >= 1 / g.hz then
+                local d = g.acc
+                g.acc = 0
+                for _, c in ipairs(g.conns) do
+                    if sig == "Stepped" then pcall(c.Fire, c, os.clock(), d) else pcall(c.Fire, c, d) end
+                end
+            end
+        end
+    end
+end
+track(RunService.Heartbeat:Connect(function(dt) drive("Heartbeat", dt); drive("Stepped", dt) end))
+track(RunService.RenderStepped:Connect(function(dt) drive("RenderStepped", dt) end))
+
+local function measure(sec)
+    local sum, n = 0, 0
+    local c = RunService.RenderStepped:Connect(function(dt) sum += dt; n += 1 end)
+    task.wait(sec)
+    c:Disconnect()
+    return n > 0 and sum / n or 0
+end
+
+-- A/B/A/B: baca rata-rata frame time dengan script normal vs dimatikan; selisihnya = biaya script itu
+-- uji sekumpulan grup sekaligus (dipakai per grup dan per script); hasil = ms per frame
+function GOV.testGroups(list)
+    if GOV.busy then return nil end
+    GOV.busy = true
+    local prev = {}
+    for i, g in ipairs(list) do prev[i] = g.hz; GOV.set(g, 0) end
+    local a, b = {}, {}
+    for r = 1, 2 do
+        a[r] = measure(3)
+        for _, g in ipairs(list) do GOV.set(g, -1) end
+        b[r] = measure(3)
+        for _, g in ipairs(list) do GOV.set(g, 0) end
+    end
+    for i, g in ipairs(list) do GOV.set(g, prev[i]) end
+    GOV.busy = false
+    return ((a[1] + a[2]) / 2 - (b[1] + b[2]) / 2) * 1000
+end
+
+function GOV.test(g)
+    local c = GOV.testGroups({ g })
+    if c then
+        g.cost = c
+        say(string.format("Uji %s: ~%.1f ms per frame", short(g.src), c))
+    end
+end
+
+function GOV.testAll()
+    if GOV.busy then return end
+    if not GOV.scan() then say("Butuh getconnections dan debug.info"); return end
+    local list = {}
+    for _, g in pairs(GOV.groups) do
+        if not g.protected and not keepName(g.src) then list[#list + 1] = g end
+    end
+    table.sort(list, function(a, b) return a.n > b.n end)
+    local top = {}
+    for i = 1, math.min(8, #list) do top[i] = list[i] end
+    for i, g in ipairs(top) do
+        if not alive then return end
+        say("Uji " .. i .. "/" .. #top .. ": " .. short(g.src))
+        GOV.test(g)
+        GOV.render()
+    end
+    local n = 0
+    for _, g in ipairs(top) do
+        if (g.cost or 0) > 0.5 then
+            GOV.set(g, g.sig == "RenderStepped" and 30 or 15)
+            n += 1
+        end
+    end
+    saveCfg()
+    GOV.render()
+    say("Uji selesai: " .. n .. " script berat di-throttle")
+end
+
+function GOV.autoMap()
+    if not GOV.scan() then say("Butuh getconnections dan debug.info"); return end
+    local n = 0
+    for _, g in pairs(GOV.groups) do
+        if not g.protected and g.src:find("^Workspace") and not keepName(g.src) then
+            GOV.set(g, g.sig == "RenderStepped" and 30 or 20)
+            n += 1
+        end
+    end
+    saveCfg()
+    GOV.render()
+    say("Auto: " .. n .. " grup script di Workspace di-throttle")
+end
+
+function GOV.reset()
+    for _, g in pairs(GOV.groups) do GOV.set(g, 0) end
+    CFG.rates = {}
+    saveCfg()
+    GOV.render()
+    say("Semua script dikembalikan normal")
+end
+
+function GOV.anyActive()
+    for _, g in pairs(GOV.groups) do if g.hz ~= 0 then return true end end
+    return false
+end
+
+-- =====================================================================
+--  5) SCANNER SCRIPT MAP
+--  Daftar script yang lagi jalan + status per script:
+--    AKTIF = normal | HEMAT = koneksinya dijalankan 15/30x per detik
+--    BEKU  = koneksi Heartbeat/RenderStepped/Stepped dibekukan (bisa lanjut lagi persis di tempat)
+--    MATI  = Script.Disabled = true (threads berhenti; kalau diaktifkan lagi, script mulai dari awal)
+-- =====================================================================
+local SCR = { list = {}, filter = "", busy = false }
+local SCR_NAMES = { Animate = true, Health = true, Sound = true, RbxCharacterSounds = true, ControlScript = true, PlayerModule = true }
+local STATE_TXT = { [0] = "AKTIF", [3] = "HEMAT", [1] = "BEKU", [2] = "MATI" }
+local STATE_NEXT = { [0] = 3, [3] = 1, [1] = 2, [2] = 0 }
+
+local function areaOf(p)
+    if p:find("^Workspace") then return "Map" end
+    if p:find("PlayerGui", 1, true) then return "UI" end
+    if p:find("PlayerScripts", 1, true) then return "Player" end
+    if p:find("Backpack", 1, true) then return "Tool" end
+    return "Lain"
+end
+
+function SCR.apply(it, st)
+    if st == it.state then return end
+    if it.state == 2 then pcall(function() it.inst.Disabled = false end) end
+    for _, g in ipairs(it.groups) do GOV.set(g, 0) end
+    if st == 3 then
+        for _, g in ipairs(it.groups) do GOV.set(g, g.sig == "RenderStepped" and 30 or 15) end
+    elseif st == 1 then
+        for _, g in ipairs(it.groups) do GOV.set(g, -1) end
+    elseif st == 2 then
+        pcall(function() it.inst.Disabled = true end)
+    end
+    it.state = st
+    CFG.scripts[it.path] = (st > 0) and st or nil
+end
+
+function SCR.scan()
+    if SCR.busy then return end
+    local getter = (type(getrunningscripts) == "function" and getrunningscripts) or (type(getscripts) == "function" and getscripts)
+    if not getter then say("Executor tanpa getrunningscripts atau getscripts"); return end
+    SCR.busy = true
+    local ok, list = pcall(getter)
+    if not ok or type(list) ~= "table" then SCR.busy = false; say("Gagal membaca daftar script"); return end
+    GOV.scan()
+    local byPath = {}
+    for _, g in pairs(GOV.groups) do
+        byPath[g.src] = byPath[g.src] or {}
+        table.insert(byPath[g.src], g)
+    end
+    local old = {}
+    for _, it in ipairs(SCR.list) do old[it.path] = it end
+    local out, found = {}, {}
+    for _, s in ipairs(list) do
+        if typeof(s) == "Instance" and (s:IsA("LocalScript") or s:IsA("Script")) then
+            local path
+            pcall(function() path = s:GetFullName() end)
+            if path and not found[path] and not SCR_NAMES[s.Name] and not isProtected(path) then
+                found[path] = true
+                local it = old[path] or { path = path, state = 0 }
+                it.inst, it.name, it.area = s, s.Name, areaOf(path)
+                it.groups = byPath[path] or {}
+                it.risk = keepName(path)
+                local n = 0
+                for _, g in ipairs(it.groups) do n += g.n end
+                it.conns = n
+                out[#out + 1] = it
+            end
+        end
+    end
+    -- script yang sudah di-MATI tidak muncul lagi di daftar "berjalan", tetap tampilkan supaya bisa dinyalakan
+    for path, it in pairs(old) do
+        if it.state == 2 and not found[path] and it.inst and it.inst.Parent then out[#out + 1] = it end
+    end
+    table.sort(out, function(a, b)
+        if a.conns ~= b.conns then return a.conns > b.conns end
+        return a.path < b.path
+    end)
+    SCR.list = out
+    SCR.busy = false
+    SCR.render()
+    say("Scan script: " .. #out .. " script")
+end
+
+function SCR.applySaved()
+    local n = 0
+    for _, it in ipairs(SCR.list) do
+        local st = CFG.scripts[it.path]
+        if st and it.state == 0 then SCR.apply(it, st); n += 1 end
+    end
+    SCR.render()
+    if n > 0 then say("Status script tersimpan diterapkan: " .. n) end
+end
+
+function SCR.test(it)
+    if #it.groups == 0 then
+        say(it.name .. ": tidak punya koneksi RunService, jadi tidak bisa diuji. Coba MATI manual.")
+        return
+    end
+    local c = GOV.testGroups(it.groups)
+    if c then
+        it.cost = c
+        say(string.format("Uji %s: ~%.1f ms per frame", it.name, c))
+    end
+end
+
+function SCR.testAll()
+    if GOV.busy then return end
+    if #SCR.list == 0 then SCR.scan() end
+    local cand = {}
+    for _, it in ipairs(SCR.list) do
+        if #it.groups > 0 and it.state == 0 and not it.risk then cand[#cand + 1] = it end
+    end
+    table.sort(cand, function(a, b) return a.conns > b.conns end)
+    local top = math.min(10, #cand)
+    for i = 1, top do
+        if not alive then return end
+        say("Uji script " .. i .. "/" .. top .. ": " .. cand[i].name)
+        SCR.test(cand[i])
+        SCR.render()
+    end
+    local n = 0
+    for i = 1, top do
+        if (cand[i].cost or 0) > 0.5 then SCR.apply(cand[i], 3); n += 1 end
+    end
+    saveCfg()
+    SCR.render()
+    say("Uji script selesai: " .. n .. " script berat di-HEMAT")
+end
+
+function SCR.restoreAll()
+    for _, it in ipairs(SCR.list) do
+        if it.state == 2 then pcall(function() it.inst.Disabled = false end) end
+    end
+end
+
+function SCR.resetAll()
+    for _, it in ipairs(SCR.list) do
+        if it.state ~= 0 then SCR.apply(it, 0) end
+    end
+    CFG.scripts = {}
+    saveCfg()
+    SCR.render()
+    say("Semua script dikembalikan AKTIF")
+end
+
+function SCR.render()
+    if not UI.scr then return end
+    for _, c in ipairs(UI.scr:GetChildren()) do
+        if c:IsA("Frame") or c:IsA("TextLabel") then c:Destroy() end
+    end
+    local shown, f = 0, SCR.filter
+    for _, it in ipairs(SCR.list) do
+        if f == "" or it.path:lower():find(f, 1, true) then
+            shown += 1
+            if shown > 20 then break end
+            local r = UI.new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = UI.ROW, BackgroundTransparency = 0.2,
+                BorderSizePixel = 0, LayoutOrder = shown }, UI.scr)
+            UI.corner(r, 8)
+            local info = it.name .. "  ·  " .. it.area .. (it.risk and "  ·  INTI" or "") .. "\n"
+                .. (it.conns > 0 and ("koneksi x" .. it.conns) or "loop/event saja")
+                .. (it.cost and string.format("  ·  ~%.1fms", it.cost) or "")
+            UI.label(r, info, 10, (it.cost and it.cost > 0.5) and UI.AMB or (it.risk and UI.ACC or UI.TXT), nil,
+                { Size = UDim2.new(1, -116, 1, 0), Position = UDim2.fromOffset(8, 0), TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd })
+            local t = UI.new("TextButton", { Size = UDim2.fromOffset(38, 24), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -64, 0.5, 0),
+                Text = "Uji", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = UI.TXT, BackgroundColor3 = UI.BTN, BorderSizePixel = 0, AutoButtonColor = false }, r)
+            UI.corner(t, 7)
+            t.Activated:Connect(function() task.spawn(function() SCR.test(it); SCR.render() end) end)
+            local st = it.state
+            local b = UI.new("TextButton", { Size = UDim2.fromOffset(54, 24), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0),
+                Text = STATE_TXT[st], Font = Enum.Font.GothamBold, TextSize = 10,
+                TextColor3 = (st == 0) and UI.MUTE or ((st == 2) and UI.TXT or UI.DARK),
+                BackgroundColor3 = (st == 0) and UI.OFFC or ((st == 2) and UI.ACC or UI.AMB), BorderSizePixel = 0, AutoButtonColor = false }, r)
+            UI.corner(b, 7)
+            b.Activated:Connect(function()
+                local nxt = STATE_NEXT[it.state]
+                if #it.groups == 0 and (nxt == 3 or nxt == 1) then nxt = 2 end
+                SCR.apply(it, nxt)
+                saveCfg()
+                SCR.render()
+            end)
+        end
+    end
+    if shown == 0 then
+        UI.label(UI.scr, (#SCR.list == 0) and "Belum ada data. Tekan Scan script." or "Tidak ada yang cocok dengan pencarian.",
+            11, UI.MUTE, nil, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 1 })
+    end
+end
+
+-- =====================================================================
+--  6) MONITOR REMOTE RAMAI
+--  Banyak lag map datang dari RemoteEvent yang menembak client terus-menerus (efek, update UI).
+--  Pantau berapa event per detik tiap remote, lalu bisukan yang spam. Remote combat dan gym tidak ditampilkan.
+-- =====================================================================
+local RM = { list = {}, busy = false, muted = {} }
+
+local function rmSkip(path)
+    return path:find("CombatRemotes", 1, true) ~= nil or keepName(path)
+end
+
+function RM.scan(sec)
+    if RM.busy then return end
+    RM.busy = true
+    local counters, cs = {}, {}
+    for _, o in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+        if o:IsA("BaseRemoteEvent") then
+            local path = o:GetFullName()
+            if not rmSkip(path) then
+                local rec = { inst = o, n = 0, path = path, name = o.Name }
+                counters[#counters + 1] = rec
+                local ok, c = pcall(function() return o.OnClientEvent:Connect(function() rec.n += 1 end) end)
+                if ok then cs[#cs + 1] = c end
+            end
+        end
+    end
+    say("Pantau remote " .. sec .. " dtk...")
+    task.wait(sec)
+    for _, c in ipairs(cs) do pcall(function() c:Disconnect() end) end
+    for _, rec in ipairs(counters) do
+        rec.rate = rec.n / sec
+        rec.muted = RM.muted[rec.path] ~= nil
+    end
+    table.sort(counters, function(a, b) return a.rate > b.rate end)
+    RM.list = counters
+    RM.busy = false
+    RM.render()
+    say("Pantau selesai: " .. #counters .. " remote")
+end
+
+function RM.setMute(rec, on)
+    if not CAP.conn then say("Butuh getconnections"); return end
+    local ok, list = pcall(getconnections, rec.inst.OnClientEvent)
+    if not ok or type(list) ~= "table" then return end
+    for _, c in ipairs(list) do
+        pcall(function() if on then c:Disable() else c:Enable() end end)
+    end
+    RM.muted[rec.path] = on and rec.inst or nil
+    rec.muted = on
+    CFG.remotes[rec.path] = on or nil
+end
+
+function RM.applySaved()
+    if not CAP.conn then return end
+    local n = 0
+    for path in pairs(CFG.remotes) do
+        local cur = game
+        for seg in path:gmatch("[^%.]+") do cur = cur and cur:FindFirstChild(seg) end
+        if cur and cur ~= game and cur:IsA("BaseRemoteEvent") then
+            RM.setMute({ inst = cur, path = path }, true)
+            n += 1
+        end
+    end
+    if n > 0 then say("Remote bisu tersimpan diterapkan: " .. n) end
+end
+
+function RM.restoreAll()
+    for _, inst in pairs(RM.muted) do
+        local ok, list = pcall(getconnections, inst.OnClientEvent)
+        if ok and type(list) == "table" then
+            for _, c in ipairs(list) do pcall(function() c:Enable() end) end
+        end
+    end
+    RM.muted = {}
+end
+
+function RM.resetAll()
+    RM.restoreAll()
+    CFG.remotes = {}
+    for _, rec in ipairs(RM.list) do rec.muted = false end
+    saveCfg()
+    RM.render()
+    say("Semua remote dibunyikan lagi")
+end
+
+function RM.render()
+    if not UI.rm then return end
+    for _, c in ipairs(UI.rm:GetChildren()) do
+        if c:IsA("Frame") or c:IsA("TextLabel") then c:Destroy() end
+    end
+    for i = 1, math.min(12, #RM.list) do
+        local rec = RM.list[i]
+        local r = UI.new("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = UI.ROW, BackgroundTransparency = 0.2,
+            BorderSizePixel = 0, LayoutOrder = i }, UI.rm)
+        UI.corner(r, 8)
+        UI.label(r, string.format("%s  ·  %.1f/dtk", rec.name, rec.rate or 0), 11, (rec.rate or 0) > 5 and UI.AMB or UI.TXT, nil,
+            { Size = UDim2.new(1, -78, 1, 0), Position = UDim2.fromOffset(8, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+        local b = UI.new("TextButton", { Size = UDim2.fromOffset(62, 22), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0),
+            Text = rec.muted and "BISU" or "BUNYI", Font = Enum.Font.GothamBold, TextSize = 10,
+            TextColor3 = rec.muted and UI.TXT or UI.MUTE, BackgroundColor3 = rec.muted and UI.ACC or UI.OFFC, BorderSizePixel = 0, AutoButtonColor = false }, r)
+        UI.corner(b, 7)
+        b.Activated:Connect(function()
+            RM.setMute(rec, not rec.muted)
+            saveCfg()
+            RM.render()
+        end)
+    end
+    if #RM.list == 0 then
+        UI.label(UI.rm, "Belum ada data. Tekan Pantau, lalu lakukan aktivitas biasa di map.",
+            11, UI.MUTE, nil, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 1 })
+    end
+end
+
+-- =====================================================================
+--  UI
+-- =====================================================================
+UI.BG, UI.ROW, UI.BTN = Color3.fromRGB(16, 13, 30), Color3.fromRGB(30, 26, 52), Color3.fromRGB(46, 41, 72)
+UI.TXT, UI.MUTE = Color3.fromRGB(241, 236, 227), Color3.fromRGB(160, 156, 182)
+UI.ON, UI.OFFC, UI.ACC, UI.AMB = Color3.fromRGB(92, 224, 176), Color3.fromRGB(52, 47, 78), Color3.fromRGB(255, 77, 94), Color3.fromRGB(255, 181, 71)
+UI.DARK = Color3.fromRGB(26, 12, 16)
+
+function UI.new(cls, props, parent)
+    local o = Instance.new(cls)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+function UI.corner(o, r) return UI.new("UICorner", { CornerRadius = UDim.new(0, r) }, o) end
+function UI.label(parent, txt, size, color, font, props)
+    local p = { Text = txt, TextSize = size, TextColor3 = color, Font = font or Enum.Font.GothamMedium,
+        BackgroundTransparency = 1, BorderSizePixel = 0, TextXAlignment = Enum.TextXAlignment.Left }
+    for k, v in pairs(props or {}) do p[k] = v end
+    return UI.new("TextLabel", p, parent)
+end
+
+local new, corner, label = UI.new, UI.corner, UI.label
+local BG, ROW, BTN, TXT, MUTE, ON, OFFC, ACC, AMB, DARK =
+    UI.BG, UI.ROW, UI.BTN, UI.TXT, UI.MUTE, UI.ON, UI.OFFC, UI.ACC, UI.AMB, UI.DARK
+local LO = 0
+local function nextLO() LO += 1; return LO end
+
+UI.sg = new("ScreenGui", { Name = "SIFB_LagPro", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 1001,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, nil)
+local okp = pcall(function() UI.sg.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") end)
+if not okp or not UI.sg.Parent then UI.sg.Name = "TouchGui"; UI.sg.Parent = PGui end
+
+local W_FULL, W_MIN = 310, 46
+UI.win = new("Frame", { Size = UDim2.fromOffset(W_FULL, 440), Position = UDim2.fromOffset(20, 70), BackgroundColor3 = BG,
+    BackgroundTransparency = 0.06, BorderSizePixel = 0, ClipsDescendants = true }, UI.sg)
+corner(UI.win, 14)
+new("UIStroke", { Color = ACC, Thickness = 1.5, Transparency = 0.35 }, UI.win)
+
+UI.hd = new("Frame", { Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Active = true }, UI.win)
+label(UI.hd, "SIFB LAG PRO", 13, TXT, Enum.Font.GothamBlack, { Position = UDim2.fromOffset(12, 5), Size = UDim2.new(1, -60, 0, 16) })
+UI.status = label(UI.hd, "siap", 10, MUTE, Enum.Font.RobotoMono, { Position = UDim2.fromOffset(12, 24), Size = UDim2.new(1, -60, 0, 16),
+    TextTruncate = Enum.TextTruncate.AtEnd })
+UI.minBtn = new("TextButton", { Size = UDim2.fromOffset(28, 28), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 9),
+    Text = "-", Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = TXT, BackgroundColor3 = BTN, BorderSizePixel = 0, AutoButtonColor = false }, UI.hd)
+corner(UI.minBtn, 9)
+
+UI.body = new("ScrollingFrame", { Position = UDim2.fromOffset(0, 46), Size = UDim2.new(1, 0, 1, -46), BackgroundTransparency = 1,
+    BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = MUTE, CanvasSize = UDim2.new(),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y }, UI.win)
+new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, UI.body)
+new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 12) }, UI.body)
+
+local collapsed = false
+UI.minBtn.Activated:Connect(function()
+    collapsed = not collapsed
+    UI.body.Visible = not collapsed
+    UI.win.Size = collapsed and UDim2.fromOffset(W_FULL, 46) or UDim2.fromOffset(W_FULL, 440)
+    UI.minBtn.Text = collapsed and "+" or "-"
+end)
+
+local drag
+UI.hd.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+        drag = { sx = i.Position.X, sy = i.Position.Y, ox = UI.win.Position.X.Offset, oy = UI.win.Position.Y.Offset }
+    end
+end)
+track(UIS.InputChanged:Connect(function(i)
+    if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+        UI.win.Position = UDim2.fromOffset(drag.ox + i.Position.X - drag.sx, drag.oy + i.Position.Y - drag.sy)
+    end
+end))
+track(UIS.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then drag = nil end
+end))
+track(UIS.InputBegan:Connect(function(i, gp)
+    if not gp and i.KeyCode == Enum.KeyCode.F6 and not UI.hosted then UI.win.Visible = not UI.win.Visible end
+end))
+
+local function mkRow(h)
+    local r = new("Frame", { Size = UDim2.new(1, 0, 0, h or 30), BackgroundColor3 = ROW, BackgroundTransparency = 0.2,
+        BorderSizePixel = 0, LayoutOrder = nextLO() }, UI.body)
+    corner(r, 8)
+    return r
+end
+local function addHead(text)
+    label(UI.body, (text:upper():gsub("(.)", "%1 ")), 10, MUTE, Enum.Font.RobotoMono, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = nextLO() })
+end
+local function addToggle(title, key, fn)
+    local r = mkRow(30)
+    label(r, title, 12, TXT, nil, { Size = UDim2.new(1, -64, 1, 0), Position = UDim2.fromOffset(8, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+    local b = new("TextButton", { Size = UDim2.fromOffset(48, 22), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0),
+        Text = "", Font = Enum.Font.GothamBold, TextSize = 11, BorderSizePixel = 0, AutoButtonColor = false }, r)
+    corner(b, 11)
+    local function paint()
+        b.Text = CFG[key] and "ON" or "OFF"
+        b.BackgroundColor3 = CFG[key] and ON or OFFC
+        b.TextColor3 = CFG[key] and DARK or MUTE
+    end
+    paint()
+    b.Activated:Connect(function()
+        CFG[key] = not CFG[key]
+        paint()
+        pcall(fn, CFG[key])
+        saveCfg()
+    end)
+end
+local function addStep(title, key, mn, mx, st, fn)
+    local r = mkRow(30)
+    label(r, title, 12, TXT, nil, { Size = UDim2.new(1, -130, 1, 0), Position = UDim2.fromOffset(8, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+    local function sb(txt, x)
+        local b = new("TextButton", { Size = UDim2.fromOffset(26, 22), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, x, 0.5, 0),
+            Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = TXT, BackgroundColor3 = BTN, BorderSizePixel = 0, AutoButtonColor = false }, r)
+        corner(b, 7)
+        return b
+    end
+    local plus, minus = sb("+", -6), sb("-", -70)
+    local vl = label(r, "", 12, AMB, Enum.Font.GothamBold, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -34, 0.5, 0),
+        Size = UDim2.fromOffset(34, 22), TextXAlignment = Enum.TextXAlignment.Center })
+    local function paint() vl.Text = tostring(CFG[key]) end
+    paint()
+    local function bump(d)
+        CFG[key] = math.clamp(CFG[key] + d * st, mn, mx)
+        paint()
+        pcall(fn, CFG[key])
+        saveCfg()
+    end
+    plus.Activated:Connect(function() bump(1) end)
+    minus.Activated:Connect(function() bump(-1) end)
+end
+local function addBtns(specs)
+    local r = new("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, LayoutOrder = nextLO() }, UI.body)
+    local n = #specs
+    for i, s in ipairs(specs) do
+        local b = new("TextButton", { Size = UDim2.new(1 / n, -4, 1, 0), Position = UDim2.new((i - 1) / n, 2, 0, 0), Text = s[1],
+            Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = TXT, BackgroundColor3 = s[3] or BTN, BorderSizePixel = 0, AutoButtonColor = false }, r)
+        corner(b, 8)
+        b.Activated:Connect(function() task.spawn(s[2]) end)
+    end
+end
+
+addHead("Part peta")
+addToggle("Culling per-zona", "cull", function(on)
+    if on then CULL.start() else CULL.stop(false) end
+end)
+addStep("Jarak tampil (stud)", "cullDist", 60, 400, 20, function() end)
+
+addHead("UI peta")
+addToggle("GUI jauh (billboard/surface)", "gui", function(on)
+    if on then GD.guiStart() else GD.guiStop() end
+end)
+addStep("Jarak GUI (stud)", "guiDist", 20, 300, 10, function() GD.guiRefresh() end)
+addToggle("Matikan PlayerList", "plist", function(on)
+    if on then GD.plistOn() else GD.plistOff() end
+end)
+addToggle("Matikan hiasan UI (stroke/gradient)", "deco", function(on)
+    if on then GD.decoStart() else GD.decoStop() end
+end)
+addBtns({ { "Pindai UI terberat", HV.scan } })
+UI.heavy = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextLO() }, UI.body)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.heavy)
+
+addHead("Fisika")
+addToggle("Fisika dan mesh hemat", "phys", function(on)
+    if on then PH.start() else PH.stop() end
+end)
+
+addHead("Script governor")
+addBtns({ { "Pindai", function()
+    if GOV.scan() then GOV.render(); say("Pindai selesai") else say("Butuh getconnections dan debug.info") end
+end }, { "Auto map", GOV.autoMap }, { "Uji semua", GOV.testAll, ACC }, { "Reset", GOV.reset } })
+UI.gov = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextLO() }, UI.body)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.gov)
+label(UI.body, "Uji = matikan script sebentar (sekitar 12 dtk) dan baca selisih ms per frame. Kalau layar GPU-bound, hasilnya ~0 ms. Throttle = jalan sekian kali per detik, bukan dimatikan.",
+    10, MUTE, Enum.Font.Gotham, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = nextLO() })
+
+local HZ_CYCLE = { 0, 30, 15, 8 }
+function GOV.render()
+    for _, c in ipairs(UI.gov:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    local list = {}
+    for _, g in pairs(GOV.groups) do
+        if not g.protected then list[#list + 1] = g end
+    end
+    local function score(g) return (g.hz ~= 0 and 1000 or 0) + g.n end
+    table.sort(list, function(a, b)
+        local sa, sb = score(a), score(b)
+        if sa ~= sb then return sa > sb end
+        return a.key < b.key
+    end)
+    for i = 1, math.min(14, #list) do
+        local g = list[i]
+        local r = new("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = ROW, BackgroundTransparency = 0.2,
+            BorderSizePixel = 0, LayoutOrder = i }, UI.gov)
+        corner(r, 8)
+        local info = short(g.src) .. "\n" .. g.sig .. " x" .. g.n .. (g.cost and string.format(" · ~%.1fms", g.cost) or "")
+        label(r, info, 10, (g.cost and g.cost > 0.5) and AMB or TXT, nil, { Size = UDim2.new(1, -116, 1, 0), Position = UDim2.fromOffset(8, 0),
+            TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd })
+        local t = new("TextButton", { Size = UDim2.fromOffset(38, 24), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -64, 0.5, 0),
+            Text = "Uji", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = TXT, BackgroundColor3 = BTN, BorderSizePixel = 0, AutoButtonColor = false }, r)
+        corner(t, 7)
+        t.Activated:Connect(function() task.spawn(function() GOV.test(g); GOV.render() end) end)
+        local on = g.hz ~= 0
+        local b = new("TextButton", { Size = UDim2.fromOffset(54, 24), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0),
+            Text = on and (g.hz > 0 and (g.hz .. "Hz") or "MATI") or "NORMAL", Font = Enum.Font.GothamBold, TextSize = 10,
+            TextColor3 = on and DARK or MUTE, BackgroundColor3 = on and ON or OFFC, BorderSizePixel = 0, AutoButtonColor = false }, r)
+        corner(b, 7)
+        b.Activated:Connect(function()
+            local cur, idx = g.hz, 1
+            for k, v in ipairs(HZ_CYCLE) do if v == cur then idx = k end end
+            GOV.set(g, HZ_CYCLE[idx % #HZ_CYCLE + 1])
+            saveCfg()
+            GOV.render()
+        end)
+    end
+    if #list == 0 then
+        label(UI.gov, CAP.conn and CAP.dbg and "Belum ada grup. Tekan Pindai." or "Executor tanpa getconnections atau debug.info: governor tidak tersedia.",
+            11, MUTE, nil, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 1 })
+    end
+end
+GOV.render()
+
+addHead("Scanner script map")
+do
+    local r = mkRow(30)
+    local tb = new("TextBox", { Size = UDim2.new(1, -16, 0, 22), Position = UDim2.fromOffset(8, 4), BackgroundColor3 = BTN, Text = "",
+        PlaceholderText = "cari nama/path script...", PlaceholderColor3 = MUTE, TextColor3 = TXT, Font = Enum.Font.Gotham, TextSize = 11,
+        ClearTextOnFocus = false, BorderSizePixel = 0, TextXAlignment = Enum.TextXAlignment.Left }, r)
+    corner(tb, 6)
+    tb:GetPropertyChangedSignal("Text"):Connect(function()
+        SCR.filter = tb.Text:lower()
+        SCR.render()
+    end)
+end
+addBtns({ { "Scan script", SCR.scan }, { "Uji semua", SCR.testAll, ACC }, { "Reset script", SCR.resetAll } })
+UI.scr = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextLO() }, UI.body)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.scr)
+label(UI.body, "AKTIF = normal. HEMAT = jalan 15/30x per detik. BEKU = koneksi dibekukan. MATI = script dimatikan penuh (mulai dari awal kalau dinyalakan lagi). Tanda INTI = script combat/gym, hati-hati. Script tanpa koneksi hanya punya pilihan AKTIF dan MATI.",
+    10, MUTE, Enum.Font.Gotham, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = nextLO() })
+SCR.render()
+
+addHead("Remote ramai")
+addBtns({ { "Pantau 15 dtk", function() RM.scan(15) end }, { "Reset remote", RM.resetAll } })
+UI.rm = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextLO() }, UI.body)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.rm)
+RM.render()
+
+addBtns({ { "Pulihkan semua dan tutup", function() env.SIFB_LAGPRO_STOP() end, Color3.fromRGB(90, 30, 40) } })
+
+-- =====================================================================
+--  LOOP UTAMA
+-- =====================================================================
+local fps, fa, fn_ = 60, 0, 0
+track(RunService.RenderStepped:Connect(function(dt)
+    fa += dt; fn_ += 1
+    if fa >= 0.5 then fps = math.floor(fn_ / fa + 0.5); fa, fn_ = 0, 0 end
+end))
+
+task.spawn(function()
+    local n = 0
+    while alive do
+        task.wait(0.4)
+        n += 1
+        pcall(CULL.tick)
+        if n % 3 == 0 and not GOV.busy then
+            local cells = 0
+            for _ in pairs(CULL.cells) do cells += 1 end
+            UI.status.Text = string.format("FPS %d | part sembunyi %d/%d | zona %d", fps, CULL.hiddenParts(), CULL.total, cells)
+        end
+        if n % 12 == 0 then
+            if CFG.plist then pcall(GD.plistOn) end
+            if GOV.anyActive() then pcall(GOV.scan) end
+        end
+    end
+end)
+
+function env.SIFB_LAGPRO_STOP()
+    alive = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    -- pulihkan semua yang diubah, tapi pilihan tersimpan (throttle, script, remote) tetap ada di file
+    local keepR, keepS, keepM = {}, {}, {}
+    for k, v in pairs(CFG.rates) do keepR[k] = v end
+    for k, v in pairs(CFG.scripts) do keepS[k] = v end
+    for k, v in pairs(CFG.remotes) do keepM[k] = v end
+    pcall(SCR.restoreAll)
+    pcall(RM.restoreAll)
+    for _, g in pairs(GOV.groups) do pcall(GOV.set, g, 0) end
+    CFG.rates, CFG.scripts, CFG.remotes = keepR, keepS, keepM
+    pcall(CULL.stop, true)
+    pcall(GD.guiStop)
+    pcall(GD.decoStop)
+    pcall(GD.plistOff)
+    pcall(PH.stop)
+    saveCfg()
+    pcall(function() if UI.hosted then UI.body:Destroy() end end)
+    pcall(function() UI.sg:Destroy() end)
+    env.SIFB_LAGPRO_STOP = nil
+end
+
+-- =====================================================================
+--  START
+-- =====================================================================
+-- mode tertanam: kalau hub menyediakan wadah (tab), isi panel dipindah ke sana dan jendela sendiri disembunyikan
+do
+    local HOST = env.SIFB_LAGPRO_HOST
+    if typeof(HOST) == "Instance" and HOST.Parent then
+        UI.win.Visible = false
+        UI.body.Parent = HOST
+        UI.body.Position = UDim2.fromOffset(0, 0)
+        UI.body.Size = UDim2.new(1, 0, 1, 0)
+        UI.hosted = true
+        UI.status = label(UI.body, "siap", 10, MUTE, Enum.Font.RobotoMono,
+            { Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 0, TextTruncate = Enum.TextTruncate.AtEnd })
+    end
+end
+
+if CFG.cull then CULL.start() end
+if CFG.gui then GD.guiStart() end
+if CFG.deco then GD.decoStart() end
+if CFG.plist then GD.plistOn() end
+if CFG.phys then PH.start() end
+task.delay(3, function()
+    if not alive then return end
+    if GOV.scan() then
+        local n = 0
+        for key, hz in pairs(CFG.rates) do
+            local g = GOV.groups[key]
+            if g and not g.protected then GOV.set(g, hz); n += 1 end
+        end
+        GOV.render()
+        if n > 0 then say("Throttle tersimpan diterapkan: " .. n .. " grup") end
+    end
+end)
+task.delay(6, function()
+    if not alive then return end
+    pcall(SCR.scan)
+    pcall(SCR.applySaved)
+    pcall(RM.applySaved)
+end)
+say("siap | F6 = sembunyi/tampil")
+
+]=====]
+
 -- =====================================================================
 --  DASAR
 -- =====================================================================
-local VERSION = "1.9"  -- v1.9: perbaikan lag hub;  -- v1.8: slider Jarak render lewat jembatan langsung (env.NONO_API), parry v13.5 pulsa refresh sebelum hit;  -- v1.7: auto clash v2 (tap manusiawi, mode aman/agresif), lock+parry pause pas clash; v1.6: + parry: timing basi setelah patch game (PlaceVersion), belajar dari hit yang ke-block, cek GuardLocked; + auto clash
+local VERSION = "2.0"  -- v1.9: perbaikan lag hub;  -- v1.8: slider Jarak render lewat jembatan langsung (env.NONO_API), parry v13.5 pulsa refresh sebelum hit;  -- v1.7: auto clash v2 (tap manusiawi, mode aman/agresif), lock+parry pause pas clash; v1.6: + parry: timing basi setelah patch game (PlaceVersion), belajar dari hit yang ke-block, cek GuardLocked; + auto clash
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -3706,6 +4936,8 @@ env.__SIFB_STOP = function()
     pcall(function() if K.saveNow and UI.ready then K.saveNow() end end)
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(function() K.restore() end)
+    pcall(function() if type(env.SIFB_LAGPRO_STOP) == "function" then env.SIFB_LAGPRO_STOP() end end)
+    env.SIFB_LAGPRO_HOST, env.SIFB_LAGPRO_SAY = nil, nil
     if ROOT then pcall(function() ROOT:Destroy() end) end
 end
 
@@ -5812,7 +7044,7 @@ function W.iconBtn(parent, kind, pos, onClick)
 end
 
 -- ---------- tab: pil geser + lencana status ----------
-local TABS = { { "home", "Beranda" }, { "gym", "Gym" }, { "com", "Combat" }, { "lag", "Anti-lag" }, { "cfg", "Setelan" } }
+local TABS = { { "home", "Beranda" }, { "gym", "Gym" }, { "com", "Combat" }, { "lag", "Anti-lag" }, { "pro", "Lag Pro" }, { "cfg", "Setelan" } }
 UI.tabBar = new("Frame", { Size = UDim2.new(1, 0, 0, TABH), Position = UDim2.fromOffset(0, HDR), BackgroundTransparency = 1 }, UI.win)
 new("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.9, BorderSizePixel = 0 }, UI.tabBar)
 UI.pill = new("Frame", { Size = UDim2.new(1 / #TABS, -10, 0, 28), Position = UDim2.new(0, 5, 0.5, -14), BackgroundColor3 = TH.brand,
@@ -5859,6 +7091,7 @@ for i, t in ipairs(TABS) do
     padd(sf, 12, 12, 12, 12); vlist(sf, 8)
     UI.groups[t[1]], UI.panes[t[1]] = g, sf
 end
+if UI.panes.pro then UI.panes.pro:Destroy(); UI.panes.pro = nil end  -- v2.0: isi tab ini disuplai modul Lag Pro
 reg(function()
     for id, b in pairs(UI.tabBtn) do b.TextColor3 = (id == curTab) and TH.bone or TH.mute end
     local map = {
@@ -7269,6 +8502,26 @@ do
         else
             log("Auto clash gagal dikompilasi: " .. tostring(err), "warn")
         end
+    end
+end
+
+do
+    -- v2.0: modul Lag Pro tampil sebagai tab di hub (wadahnya UI.groups.pro)
+    local ld = loadstring or load
+    if ld and UI.groups.pro then
+        env.SIFB_LAGPRO_HOST = UI.groups.pro
+        env.SIFB_LAGPRO_SAY = function(m) log(m) end
+        local fn, err = ld(SRC.pro, "=SIFB_pro")
+        if fn then
+            task.spawn(function()
+                local ok2, e2 = pcall(fn)
+                if not ok2 then log("Lag Pro gagal dimuat: " .. tostring(e2), "err") end
+            end)
+        else
+            log("Lag Pro gagal dikompilasi: " .. tostring(err), "err")
+        end
+    else
+        log("Lag Pro tidak dimuat (executor tanpa loadstring)", "warn")
     end
 end
 
