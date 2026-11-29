@@ -1,5 +1,7 @@
 --[[
-  SKILL ISSUE FINAL BOSS v1.7  |  By Duke
+  SKILL ISSUE FINAL BOSS v1.8  |  By Duke
+  v1.8: slider Jarak render bisa digeser (jembatan langsung ke modul anti-lag) + parry v13.5: pulsa `true` tepat sebelum hit
+        prediksi supaya timestamp parry server selalu segar (kurangi ke-block kecepetan dan kena kelamaan).
 
   Satu hub untuk tiga sistem:
     1. Gym bot       (auto gym, High School Anime)
@@ -567,6 +569,13 @@ local CFG = {
     GuardLog        = true,      -- print tiap GuardValue turun (buat tuning)
     HoldRagdoll     = 0.32,      -- sama, pas ragdoll
     RefireGap       = 0.05,      -- jeda minimal antar request parry (dulu 0.30)
+
+    -- v13.5 PULSA: server nyatet waktu block (BlockState.Set(true)=os.clock) tiap `true` masuk, dan parry cuma lolos
+    -- kalau waktu itu <= window detik sebelum hit. Satu pencet awal kalau kecepatan (block lebih awal dari window =
+    -- cuma ke-block) atau telat (kena). Jadi selain pencet awal, kirim `true` lagi tepat sebelum hit prediksi.
+    PulseOn         = true,
+    PulseOffsets    = {0.11, 0.07, 0.04},  -- berapa detik sebelum hit prediksi tiap pulsa dikirim
+    PulseMinGuard   = 0.20,                -- jangan pulsa kalau GuardValue di bawah ini (hemat guard)
 }
 
 -- ============================================================
@@ -1381,6 +1390,26 @@ local function HoldLoop()
                 if Hold.down then gap = CFG.HoldRefresh and HoldInterval() or 9e9 end
                 if now - Hold.lastTrue >= gap and HoldWants(now) and RL:ok() then
                     HoldSend()
+                end
+                -- v13.5: pulsa refresh tepat sebelum hit prediksi (maks 1 pulsa per frame)
+                if CFG.PulseOn and gv >= CFG.PulseMinGuard then
+                    local pulsed = false
+                    for _, w in ipairs(Hold.win) do
+                        if w.h and not pulsed and now >= w.s and now <= w.h - 0.005 then
+                            w.pu = w.pu or {}
+                            for idx, off in ipairs(CFG.PulseOffsets) do
+                                if not w.pu[idx] and now >= w.h - off and RL:ok() then
+                                    w.pu[idx] = true
+                                    for j = 1, idx - 1 do w.pu[j] = true end  -- pulsa yang kelewat (fps rendah) dianggap udah
+                                    pcall(function() RequestBlock:FireServer(true) end)
+                                    RL:mark()
+                                    Hold.lastTrue = os.clock(); Hold.down = true; Hold.sent = Hold.sent + 1
+                                    pulsed = true
+                                    break
+                                end
+                            end
+                        end
+                    end
                 end
             elseif Hold.down and #Hold.win > 0 and not act then
                 -- jeda antar dua jendela: lepas kalau jendela berikutnya masih jauh
@@ -2928,13 +2957,21 @@ local function makeSlider(name, init, minV, maxV, color, snap, onChange)
     return s
 end
 
-makeSlider("FPS Cap (bypass)", fpsCapValue, 30, 300, BLUE, 5, function(v)
+local fpsSlider = makeSlider("FPS Cap (bypass)", fpsCapValue, 30, 300, BLUE, 5, function(v)
     fpsCapValue = v
     tryFPSCap(v)
 end)
 
 local distSlider = makeSlider("Render Distance", userDist, 64, 1024, Color3.fromRGB(0, 200, 100), 64,
     function(v) userDist = v end)
+
+-- v1.8: jembatan langsung buat hub (slider Jarak render dulu ga kebaca lewat pencarian GUI)
+env.NONO_API = {
+    getDist = function() return userDist end,
+    setDist = function(v) userDist = distSlider.set(v); return userDist end,
+    getFps = function() return fpsCapValue end,
+    setFps = function(v) fpsCapValue = fpsSlider.set(v); tryFPSCap(fpsCapValue); return fpsCapValue end,
+}
 
 local toggleRefresh = {}
 
@@ -3214,7 +3251,7 @@ unload = function()
     alive = false
     for _, c in ipairs(CONNECTIONS) do pcall(function() c:Disconnect() end) end
     runRestore(true)
-    if env.NonoCleanup == unload then env.NonoCleanup = nil end
+    if env.NonoCleanup == unload then env.NonoCleanup = nil; env.NONO_API = nil end
     sg:Destroy()
 end
 
@@ -3639,7 +3676,7 @@ say(string.format("siap | mode %s | base %.1f / max %.1f tap/detik | cap %d/dtk"
 -- =====================================================================
 --  DASAR
 -- =====================================================================
-local VERSION = "1.7"  -- v1.7: auto clash v2 (tap manusiawi, mode aman/agresif), lock+parry pause pas clash; v1.6: + parry: timing basi setelah patch game (PlaceVersion), belajar dari hit yang ke-block, cek GuardLocked; + auto clash
+local VERSION = "1.8"  -- v1.8: slider Jarak render lewat jembatan langsung (env.NONO_API), parry v13.5 pulsa refresh sebelum hit;  -- v1.7: auto clash v2 (tap manusiawi, mode aman/agresif), lock+parry pause pas clash; v1.6: + parry: timing basi setelah patch game (PlaceVersion), belajar dari hit yang ke-block, cek GuardLocked; + auto clash
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -4613,6 +4650,14 @@ function K.lagTgFlip(name)
     if t and t.btn then K.fireSig(t.btn, "MouseButton1Click") end
 end
 function K.lagSlGet(name)
+    local api = env.NONO_API
+    if api then
+        local fn = (name == "Render Distance" and api.getDist) or (name == "FPS Cap (bypass)" and api.getFps) or nil
+        if fn then
+            local okv, v = pcall(fn)
+            if okv and type(v) == "number" then return v end
+        end
+    end
     if MOD.lag.state ~= "ready" then return nil end
     local s = LG.sl and LG.sl[name]
     if not (s and s.val and s.val.Parent) then
@@ -4659,6 +4704,19 @@ end
 
 -- slider anti-lag: jalur 1 = input tiruan ke slider aslinya (getconnections), jalur 2 = panggil langsung (getgc)
 function K.lagSlSet(name, mn, mx, step, v, final)
+    local api = env.NONO_API
+    if api then
+        local fn = (name == "Render Distance" and api.setDist) or (name == "FPS Cap (bypass)" and api.setFps) or nil
+        if fn then
+            LG.apiT = LG.apiT or {}
+            local tnow = os.clock()
+            if final or tnow - (LG.apiT[name] or 0) >= 0.08 then
+                LG.apiT[name] = tnow
+                pcall(fn, v)
+            end
+            return
+        end
+    end
     if MOD.lag.state ~= "ready" then return end
     local s = LG.sl[name]
     if not (s and s.track and s.hit) then
