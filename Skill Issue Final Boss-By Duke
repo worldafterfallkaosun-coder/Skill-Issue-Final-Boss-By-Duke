@@ -1,5 +1,7 @@
 --[[
-  SKILL ISSUE FINAL BOSS v1.8  |  By Duke
+  SKILL ISSUE FINAL BOSS v1.9  |  By Duke
+  v1.9: perbaikan lag hub (scan getgc dibatasi, efek UI default mati + otomatis mati saat FPS < 30, poll modul hemat,
+        setfpscap tidak diulang tiap detik, pelindung tampilan pemain lebih ringan, LOD aksesori default 150).
   v1.8: slider Jarak render bisa digeser (jembatan langsung ke modul anti-lag) + parry v13.5: pulsa `true` tepat sebelum hit
         prediksi supaya timestamp parry server selalu segar (kurangi ke-block kecepetan dan kena kelamaan).
 
@@ -3676,7 +3678,7 @@ say(string.format("siap | mode %s | base %.1f / max %.1f tap/detik | cap %d/dtk"
 -- =====================================================================
 --  DASAR
 -- =====================================================================
-local VERSION = "1.8"  -- v1.8: slider Jarak render lewat jembatan langsung (env.NONO_API), parry v13.5 pulsa refresh sebelum hit;  -- v1.7: auto clash v2 (tap manusiawi, mode aman/agresif), lock+parry pause pas clash; v1.6: + parry: timing basi setelah patch game (PlaceVersion), belajar dari hit yang ke-block, cek GuardLocked; + auto clash
+local VERSION = "1.9"  -- v1.9: perbaikan lag hub;  -- v1.8: slider Jarak render lewat jembatan langsung (env.NONO_API), parry v13.5 pulsa refresh sebelum hit;  -- v1.7: auto clash v2 (tap manusiawi, mode aman/agresif), lock+parry pause pas clash; v1.6: + parry: timing basi setelah patch game (PlaceVersion), belajar dari hit yang ke-block, cek GuardLocked; + auto clash
 
 local Players      = game:GetService("Players")
 local RunService   = game:GetService("RunService")
@@ -3790,10 +3792,10 @@ end
 local CFGFILE = "SIFB_config.json"
 local S = {
     op = 74, sc = 100, accent = 1, motion = true, mute = true, leafGuard = true, autosave = true, fast = false,
-    mini = false, fx = true, intro = true,
+    mini = false, fx = false, intro = true,
     hk = { hub = "RightAlt", gym = "F1", parry = "F2", lock = "F3", lag = "F4", clash = "F5" },
     wp = nil, fp = nil, mp = nil,
-    bst = { cap = 2, unlock = false, quality = false, light = false, mute = false, far = false, sweep = false, protect = true, lod = 400, dist = 120 },
+    bst = { cap = 2, unlock = false, quality = false, light = false, mute = false, far = false, sweep = false, protect = true, lod = 150, dist = 120 },
     ab = { mode = 0, target = 60 },
     gate = { on = false, range = 22 },
     tune = { on = false, gpp = 0.30 },
@@ -4112,7 +4114,8 @@ function K.onCfgFound(which)
 end
 
 function K.scanAsync()
-    if SCAN.busy or not CAP.getgc then return end
+    if SCAN.busy or not CAP.getgc or (SCAN.n or 0) >= 3 then return end  -- v1.9: maks 3x scan getgc (tiap scan bisa freeze ratusan ms di HP)
+    SCAN.n = (SCAN.n or 0) + 1
     SCAN.busy = true
     task.spawn(function()
         local ok, list = pcall(getgc, true)
@@ -4145,7 +4148,7 @@ function K.ensureCfg(which)
     if CFGT[which] then K.onCfgFound(which); return true end
     if which == "war" then K.warInternals() end
     if CFGT[which] then K.onCfgFound(which); return true end
-    if CAP.getgc and not SCAN.busy and os.clock() - SCAN.last > 4 then K.scanAsync() end
+    if CAP.getgc and not SCAN.busy and os.clock() - SCAN.last > 15 then K.scanAsync() end
     return false
 end
 function K.cget(which, field)
@@ -4198,6 +4201,7 @@ end
 function K.reattach(key)
     local m = MOD[key]
     m.state, m.t0, m.err = "loading", os.clock(), nil
+    SCAN.n = 0
     if key == "gym" then GY = {}; CFGT.gym = nil; CFGT.game = nil; APPLIED.gym = nil; FAST.on = false; FAST.tried = false
     elseif key == "war" then WR = {}; CFGT.war = nil; WI = {}; APPLIED.war = nil
     else LG = { sl = {}, tg = {} }; CFGT.lagcfg = nil end
@@ -4679,6 +4683,8 @@ function K.lagDirect(name, mn, mx, v)
     LG.direct = LG.direct or {}
     local d = LG.direct[name]
     if not d then
+        if os.clock() - (LG.directT or -99) < 20 then return false end  -- v1.9: jangan scan getgc terus-menerus
+        LG.directT = os.clock()
         local ok, list = pcall(getgc, true)
         if not ok or type(list) ~= "table" then return false end
         for i = 1, #list do
@@ -5352,7 +5358,7 @@ function K.cpStart()
     if CP.running then return true end
     CP.running = true
     CP.conn = track(workspace.DescendantAdded:Connect(function(o)
-        if CP.running and cpIsChar(o) then cpSnap(o) end
+        if CP.running and (o:IsA("MeshPart") or o:IsA("Decal") or o:IsA("Texture") or o:IsA("SpecialMesh") or o:IsA("SurfaceAppearance")) and cpIsChar(o) then cpSnap(o) end
     end))
     task.spawn(function()
         for _, pl in ipairs(Players:GetPlayers()) do
@@ -5397,7 +5403,7 @@ BOOST_FX.protect = {
 function K.lodTick()
     if MOD.lag.state ~= "ready" then return end
     if not CFGT.lagcfg then
-        if CAP.getgc and not SCAN.busy and os.clock() - SCAN.last > 6 then K.scanAsync() end
+        if CAP.getgc and not SCAN.busy and os.clock() - SCAN.last > 20 then K.scanAsync() end
         return
     end
     if CFGT.lagcfg.playerLODDist ~= S.bst.lod then CFGT.lagcfg.playerLODDist = S.bst.lod end
@@ -7157,9 +7163,12 @@ reg(function()
 end, true)
 
 -- loop efek visual: border berputar, kilau judul, aurora, partikel, scanline, glitch
-local FXT = { glitch = os.clock() + 4 }
+local FXT = { glitch = os.clock() + 4, acc = 0, low = false }
 track(RunService.Heartbeat:Connect(function(dt)
-    if not S.fx then return end
+    if not S.fx or FXT.low then return end
+    FXT.acc = FXT.acc + dt
+    if FXT.acc < 0.05 then return end  -- v1.9: animasi UI maks 20x/detik
+    dt, FXT.acc = FXT.acc, 0
     local now = os.clock()
     local t = now - START
     local s = (math.sin(t * 2.4) + 1) / 2
@@ -7213,9 +7222,15 @@ task.spawn(function()
     while alive do
         task.wait(0.25)
         tick = tick + 1
-        for _, fn in ipairs({ K.pollGym, K.pollWar, K.pollLag }) do
-            local ok, e = pcall(fn)
-            if not ok and not warned then warned = true; log("Poll: " .. tostring(e), "err") end
+        for _, pr in ipairs({ { K.pollGym, MOD.gym }, { K.pollWar, MOD.war }, { K.pollLag, MOD.lag } }) do
+            -- v1.9: modul yang hilang/dilepas cukup dicek tiap 2 detik (dulu 4x/detik, scan GUI terus-menerus)
+            if pr[2].state == "ready" or pr[2].state == "loading" or tick % 8 == 0 then
+                local ok, e = pcall(pr[1])
+                if not ok and not warned then warned = true; log("Poll: " .. tostring(e), "err") end
+            end
+        end
+        if tick % 4 == 0 then
+            if V.sys.fps < 30 then FXT.low = true elseif V.sys.fps >= 45 then FXT.low = false end
         end
         if tick % 4 == 0 then
             pcall(K.pollSys)
@@ -7227,15 +7242,17 @@ task.spawn(function()
         if tick % 2 == 0 and S.bst.far then pcall(K.farStep) end
         pcall(K.gateTick)
         if tick % 4 == 0 then
-            if S.bst.unlock and not BOOST.probing then pcall(K.setCap) end
+            if S.bst.unlock and not BOOST.probing and tick % 40 == 0 then pcall(K.setCap) end
             pcall(K.capWatch)
             pcall(K.abTick)
             pcall(K.tuneTick)
             pcall(K.lodTick)
             pcall(K.energyTick)
-            pcall(K.cpGuard)
+            if tick % 12 == 0 then pcall(K.cpGuard) end
         end
-        for _, r in ipairs((OPEN) and REF or REFC) do runR(r) end
+        local doRef = OPEN or MINI or tick % 4 == 0
+        if OPEN and FXT.low and tick % 2 == 1 then doRef = false end  -- v1.9: FPS rendah = refresh UI separuhnya
+        if doRef then for _, r in ipairs((OPEN) and REF or REFC) do runR(r) end end
         if tick % 8 == 0 and DIRTY and S.autosave then K.saveNow() end
     end
 end)
